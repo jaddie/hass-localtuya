@@ -11,7 +11,7 @@ import homeassistant.helpers.config_validation as cv
 import homeassistant.helpers.device_registry as dr
 import homeassistant.helpers.entity_registry as er
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_CLIENT_ID,
     CONF_CLIENT_SECRET,
@@ -28,6 +28,7 @@ from homeassistant.const import (
 from homeassistant.core import Event, HomeAssistant, ServiceCall, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.service import async_register_admin_service
 
 from .coordinator import TuyaDevice, HassLocalTuyaData, TuyaCloudApi
 from .config_flow import ENTRIES_VERSION
@@ -36,7 +37,6 @@ from .const import (
     CONF_GATEWAY_ID,
     CONF_NODE_ID,
     CONF_NO_CLOUD,
-    CONF_PRODUCT_KEY,
     CONF_USER_ID,
     DATA_DISCOVERY,
     DOMAIN,
@@ -71,9 +71,6 @@ SERVICE_UPDATE_DPS_SCHEMA = vol.Schema(
 async def async_setup(hass: HomeAssistant, config: dict):
     """Set up the LocalTuya integration component."""
     hass.data.setdefault(DOMAIN, {})
-
-    current_entries = hass.config_entries.async_entries(DOMAIN)
-    device_cache = {}
 
     async def _handle_reload(service: ServiceCall):
         """Handle reload service call."""
@@ -126,88 +123,23 @@ async def async_setup(hass: HomeAssistant, config: dict):
         except TimeoutError:
             pass
 
-    def _device_discovered(device: dict):
-        """Update address of device if it has changed."""
-        device_ip = device["ip"]
-        device_id = device["gwId"]
-        product_key = device["productKey"]
-        # If device is not in cache, check if a config entry exists
-        entry: ConfigEntry = async_config_entry_by_device_id(hass, device_id)
-
-        if entry is None:
-            return
-
-        hass_data: HassLocalTuyaData = hass.data[DOMAIN][entry.entry_id]
-
-        if device_id not in device_cache or device_id not in device_cache.get(
-            device_id, {}
-        ):
-            if entry and device_id in entry.data[CONF_DEVICES]:
-                # Save address from config entry in cache to trigger
-                # potential update below
-                host_ip = entry.data[CONF_DEVICES][device_id][CONF_HOST]
-                device_cache[device_id] = {device_id: host_ip}
-
-        for subdev_id, dev_config in entry.data[CONF_DEVICES].items():
-            if dev_config.get(CONF_NODE_ID):
-                if gateway_id := dev_config.get(CONF_GATEWAY_ID):
-                    if entry and device_id == gateway_id:
-                        device_cache[device_id] = device_cache.get(device_id, {})
-                        device_cache[device_id].update(
-                            {subdev_id: dev_config.get(CONF_HOST)}
-                        )
-
-        if device_id not in device_cache:
-            return
-        if not entry.state == ConfigEntryState.LOADED:
-            return
-
-        if device := hass_data.devices.get(device_ip):
-            ...
-
-        # hass.create_task(hass_data.cloud_data.async_get_devices_list())
-        new_data = entry.data.copy()
-        updated = False
-        for dev_id, host in device_cache[device_id].items():
-            if dev_id not in entry.data[CONF_DEVICES]:
-                continue
-            dev_entry = entry.data[CONF_DEVICES][dev_id]
-            if host != device_ip:
-                updated = True
-                new_data[CONF_DEVICES][dev_id][CONF_HOST] = device_ip
-                device_cache[device_id][dev_id] = device_ip
-
-            if (p_key := dev_entry.get(CONF_PRODUCT_KEY)) and p_key != product_key:
-                updated = True
-                new_data[CONF_DEVICES][dev_id][CONF_PRODUCT_KEY] = product_key
-        # Update settings if something changed, otherwise try to connect. Updating
-        # settings triggers a reload of the config entry, which tears down the device
-        # so no need to connect in that case.
-        if updated:
-            _LOGGER.debug(
-                "Updating keys for device %s: %s %s", device_id, device_ip, product_key
-            )
-            new_data[ATTR_UPDATED_AT] = str(int(time.time() * 1000))
-            hass.config_entries.async_update_entry(entry, data=new_data)
-
     def _shutdown(event):
         """Clean up resources when shutting down."""
         discovery.close()
 
-    hass.services.async_register(DOMAIN, SERVICE_RELOAD, _handle_reload)
-
-    hass.services.async_register(
-        DOMAIN, SERVICE_SET_DP, _handle_set_dp, schema=SERVICE_SET_DP_SCHEMA
+    async_register_admin_service(hass, DOMAIN, SERVICE_RELOAD, _handle_reload)
+    async_register_admin_service(
+        hass, DOMAIN, SERVICE_SET_DP, _handle_set_dp, schema=SERVICE_SET_DP_SCHEMA
     )
-
-    hass.services.async_register(
+    async_register_admin_service(
+        hass,
         DOMAIN,
         SERVICE_UPDATE_DPS,
         _handle_update_dps,
         schema=SERVICE_UPDATE_DPS_SCHEMA,
     )
 
-    discovery = TuyaDiscovery(_device_discovered)
+    discovery = TuyaDiscovery()
     try:
         await discovery.start()
         hass.data[DOMAIN][DATA_DISCOVERY] = discovery

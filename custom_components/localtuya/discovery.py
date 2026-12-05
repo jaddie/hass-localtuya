@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 from hashlib import md5
-from socket import inet_aton
+from ipaddress import IPv4Address
 
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
@@ -47,11 +47,8 @@ def decrypt_udp(message):
         return decrypt(payload, UDP_KEY)
     if message[:4] == PREFIX_6699_BIN:
         unpacked = parser.unpack_message(message, hmac_key=UDP_KEY, no_retcode=None)
-        payload = unpacked.payload.decode()
-        # app sometimes has extra bytes at the end
-        while payload[-1] == chr(0):
-            payload = payload[:-1]
-        return payload
+        # The app sometimes appends NUL bytes.
+        return unpacked.payload.decode().rstrip("\0")
     return decrypt(message, UDP_KEY)
 
 
@@ -89,34 +86,29 @@ class TuyaDiscovery(asyncio.DatagramProtocol):
     def datagram_received(self, data, addr):
         """Handle received broadcast message."""
         try:
-            try:
-                data = decrypt_udp(data)
-            except Exception as ex:  # pylint: disable=broad-except
-                data = data.decode()
-            decoded = json.loads(data)
-            self.device_found(decoded)
-        except (json.JSONDecodeError, Exception) as ex:
-            # _LOGGER.debug("Bordcast from app from ip: %s", addr[0])
-            _LOGGER.debug(
-                "Failed to decode broadcast from %r: %r [%s]", addr[0], data, ex
-            )
+            payload = data if data.lstrip().startswith(b"{") else decrypt_udp(data)
+            device = json.loads(payload)
+            if isinstance(device, dict):
+                self.device_found(device)
+        except (ValueError, TypeError, RecursionError, parser.DecodeError):
+            _LOGGER.debug("Could not decode a Tuya discovery broadcast")
 
     def device_found(self, device):
         """Discover a new device."""
         gwid, ip = device.get("gwId"), device.get("ip")
-        # If device found but the ip changed.
-        if gwid in self.devices and (self.devices[gwid].get("ip") != ip):
-            self.devices.pop(gwid)
+        if not isinstance(gwid, str) or not gwid or not isinstance(ip, str):
+            return
+        IPv4Address(ip)
 
-        if gwid not in self.devices:
+        if gwid not in self.devices or self.devices[gwid]["ip"] != ip:
             self.devices[gwid] = device
             # Sort devices by ip.
             sort_devices = sorted(
-                self.devices.items(), key=lambda i: inet_aton(i[1].get("ip", "0"))
+                self.devices.items(), key=lambda item: IPv4Address(item[1]["ip"])
             )
             self.devices = dict(sort_devices)
 
-            _LOGGER.debug("Discovered device: %s", device)
+            _LOGGER.debug("Discovered Tuya device %s at %s", gwid, ip)
         if self._callback:
             self._callback(device)
 

@@ -1,12 +1,10 @@
 """"""
 
-import logging
 import base64
-import time
+import os
+
 from cryptography.hazmat.backends import default_backend
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
-
-_LOGGER = logging.getLogger(__name__)
 
 
 class AESCipher:
@@ -22,10 +20,7 @@ class AESCipher:
         """Encrypt data to be sent to device."""
         if iv:
             if iv is True:
-                if _LOGGER.isEnabledFor(logging.DEBUG):
-                    iv = b"0123456789ab"
-                else:
-                    iv = str(time.time() * 10)[:12].encode("utf8")
+                iv = os.urandom(12)
             encryptor = Cipher(algorithms.AES(self.key), modes.GCM(iv)).encryptor()
             if header:
                 encryptor.authenticate_additional_data(header)
@@ -51,14 +46,9 @@ class AESCipher:
                 iv = enc[:12]
                 enc = enc[12:]
             if tag is None:
-                decryptor = Cipher(
-                    algorithms.AES(self.key), modes.CTR(iv + b"\x00\x00\x00\x02")
-                ).decryptor()
-            else:
-                decryptor = Cipher(
-                    algorithms.AES(self.key), modes.GCM(iv, tag)
-                ).decryptor()
-            if header and (tag is not None):
+                raise ValueError("GCM decryption requires an authentication tag")
+            decryptor = Cipher(algorithms.AES(self.key), modes.GCM(iv, tag)).decryptor()
+            if header:
                 decryptor.authenticate_additional_data(header)
             raw = decryptor.update(enc) + decryptor.finalize()
         else:

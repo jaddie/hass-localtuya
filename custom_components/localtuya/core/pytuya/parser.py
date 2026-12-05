@@ -1,12 +1,15 @@
 """Tuya messages parser."""
 
+import binascii
+import hmac
 import logging
 import struct
-import hmac
-import binascii
-from hashlib import md5, sha256
-from .const import Affix, MessagesFormat, TuyaHeader, TuyaMessage
+from hashlib import sha256
+
+from cryptography.exceptions import InvalidTag
+
 from .cipher import AESCipher
+from .const import Affix, MessagesFormat, TuyaHeader, TuyaMessage
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -66,108 +69,72 @@ def unpack_message(
 ):
     """Unpack bytes into a TuyaMessage."""
     if header is None:
-        header = parse_header(data)
+        header = parse_header(data, logger)
 
+    retcode_size = struct.calcsize(MessagesFormat.RETCODE)
     if header.prefix == Affix.prefix_55aa.value:
-        # 4-word header plus return code
         header_len = struct.calcsize(MessagesFormat.HEADER_55AA)
         end_fmt = MessagesFormat.END_HMAC if hmac_key else MessagesFormat.END_55AA
-        retcode_len = 0 if no_retcode else struct.calcsize(MessagesFormat.RETCODE)
-        msg_len = header_len + header.length
+        suffix_expected = Affix.suffix_55aa.value
+        minimum_payload = 0 if no_retcode else retcode_size
     elif header.prefix == Affix.prefix_6699.value:
         if not hmac_key:
             raise TypeError("key must be provided to unpack 6699-format messages")
         header_len = struct.calcsize(MessagesFormat.HEADER_6699)
         end_fmt = MessagesFormat.END_6699
-        retcode_len = 0
-        msg_len = header_len + header.length + 4
+        suffix_expected = Affix.suffix_6699.value
+        minimum_payload = 12 + (retcode_size if no_retcode is False else 0)
     else:
-        raise ValueError(
-            "unpack_message() cannot handle message format %08X" % header.prefix
-        )
-
-    if len(data) < msg_len:
-        logger.debug(
-            "unpack_message(): not enough data to unpack payload! need %d but only have %d",
-            header_len + header.length,
-            len(data),
-        )
-        raise DecodeError(f"Not enough data to unpack payload: {data}")
+        raise DecodeError(f"Unsupported frame prefix {header.prefix:08X}")
 
     end_len = struct.calcsize(end_fmt)
-    # the retcode is technically part of the payload, but strip it as we do not want it here
-    retcode = (
-        0
-        if not retcode_len
-        else struct.unpack(
-            MessagesFormat.RETCODE, data[header_len : header_len + retcode_len]
-        )[0]
-    )
-    payload = data[header_len + retcode_len : msg_len]
-    crc, suffix = struct.unpack(end_fmt, payload[-end_len:])
-    payload = payload[:-end_len]
+    if header.total_length < header_len + end_len + minimum_payload:
+        raise DecodeError("Frame is too short for its format")
+    if len(data) < header.total_length:
+        raise DecodeError("Incomplete frame")
 
+    trailer_start = header.total_length - end_len
+    crc, suffix = struct.unpack_from(end_fmt, data, trailer_start)
+    if suffix != suffix_expected:
+        raise DecodeError("Invalid frame suffix")
+
+    payload = data[header_len:trailer_start]
+    iv = None
     if header.prefix == Affix.prefix_55aa.value:
         if hmac_key:
-            have_crc = hmac.new(
-                hmac_key, data[: (header_len + header.length) - end_len], sha256
-            ).digest()
-        else:
-            have_crc = (
-                binascii.crc32(data[: (header_len + header.length) - end_len])
-                & 0xFFFFFFFF
-            )
-
-        if suffix != Affix.suffix_55aa.value:
-            logger.debug(
-                "Suffix prefix wrong! %08X != %08X", suffix, Affix.suffix_55aa.value
-            )
-
-        if crc != have_crc:
-            if hmac_key:
-                logger.debug(
-                    "HMAC checksum wrong! %r != %r",
-                    binascii.hexlify(have_crc),
-                    binascii.hexlify(crc),
-                )
-            else:
-                logger.debug("CRC wrong! %08X != %08X", have_crc, crc)
-        crc_good = crc == have_crc
-        iv = None
-    elif header.prefix == Affix.prefix_6699.value:
-        iv = payload[:12]
-        payload = payload[12:]
+            digest = hmac.new(hmac_key, data[:trailer_start], sha256).digest()
+            if not hmac.compare_digest(crc, digest):
+                raise DecodeError("Invalid frame HMAC")
+        elif crc != (binascii.crc32(data[:trailer_start]) & 0xFFFFFFFF):
+            raise DecodeError("Invalid frame CRC")
+        has_retcode = not no_retcode
+    else:
+        iv, ciphertext = payload[:12], payload[12:]
         try:
-            cipher = AESCipher(hmac_key)
-            payload = cipher.decrypt(
-                payload,
+            payload = AESCipher(hmac_key).decrypt(
+                ciphertext,
                 use_base64=False,
                 decode_text=False,
                 iv=iv,
                 header=data[4:header_len],
                 tag=crc,
             )
-            crc_good = True
-        except:
-            crc_good = False
+        except (InvalidTag, ValueError) as ex:
+            raise DecodeError("Invalid GCM frame") from ex
 
-        retcode_len = struct.calcsize(MessagesFormat.RETCODE)
-        if no_retcode is False:
-            pass
-        elif (
+        has_retcode = no_retcode is False or (
             no_retcode is None
             and payload[0:1] != b"{"
-            and payload[retcode_len : retcode_len + 1] == b"{"
-        ):
-            retcode_len = struct.calcsize(MessagesFormat.RETCODE)
-        else:
-            retcode_len = 0
-        if retcode_len:
-            retcode = struct.unpack(MessagesFormat.RETCODE, payload[:retcode_len])[0]
-            payload = payload[retcode_len:]
+            and payload[retcode_size : retcode_size + 1] == b"{"
+        )
+
+    retcode = 0
+    if has_retcode:
+        retcode = struct.unpack_from(MessagesFormat.RETCODE, payload)[0]
+        payload = payload[retcode_size:]
 
     return TuyaMessage(
-        header.seqno, header.cmd, retcode, payload, crc, crc_good, header.prefix, iv
+        header.seqno, header.cmd, retcode, payload, crc, True, header.prefix, iv
     )
 
 
@@ -178,16 +145,12 @@ def parse_header(data: bytes, logger=_LOGGER):
     elif data[:4] == Affix.prefix_55aa.bin:
         fmt = MessagesFormat.HEADER_55AA
     else:
-        err = f"Prefix Does not match! {prefix} known {set(p for p in Affix.prefixes)}"
-        logger.error(err)
-        raise DecodeError(err)
+        raise DecodeError("Unknown frame prefix")
 
     header_len = struct.calcsize(fmt)
 
     if len(data) < header_len:
-        err = "Not enough data to unpack header"
-        logger.error(err)
-        raise DecodeError(err)
+        raise DecodeError("Incomplete frame header")
 
     unpacked = struct.unpack(fmt, data[:header_len])
     prefix = unpacked[0]
@@ -196,19 +159,14 @@ def parse_header(data: bytes, logger=_LOGGER):
         prefix, seqno, cmd, payload_len = unpacked
         total_length = payload_len + header_len
     elif prefix == Affix.prefix_6699.value:
-        prefix, unknown, seqno, cmd, payload_len = unpacked
-        # seqno |= unknown << 32
+        prefix, _, seqno, cmd, payload_len = unpacked
         total_length = payload_len + header_len + len(Affix.suffix_6699.bin)
     else:
-        err = f"Prefix Does not match! {prefix} known {set(p for p in Affix.prefixes)}"
-        logger.error(err)
-        raise DecodeError(err)
+        raise DecodeError("Unknown frame prefix")
 
     # sanity check. currently the max payload length is somewhere around 300 bytes
     if payload_len > 2000:
-        err = f"Header claims the packet size is over 2000 bytes!  It is most likely corrupt. Claimed size: {payload_len} bytes. fmt: {fmt} unpacked: {unpacked}"
-        logger.error(err)
-        raise DecodeError(err)
+        raise DecodeError(f"Frame payload exceeds 2000 bytes: {payload_len}")
 
     return TuyaHeader(prefix, seqno, cmd, payload_len, total_length)
 

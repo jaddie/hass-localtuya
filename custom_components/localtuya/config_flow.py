@@ -571,12 +571,8 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
             if dev_id in cloud_devs:
                 cloud_local_key = cloud_devs[dev_id].get(CONF_LOCAL_KEY)
                 if defaults[CONF_LOCAL_KEY] != cloud_local_key:
-                    _LOGGER.info(
-                        "New local_key detected: new %s vs old %s",
-                        cloud_local_key,
-                        defaults[CONF_LOCAL_KEY],
-                    )
-                    defaults[CONF_LOCAL_KEY] = cloud_devs[dev_id].get(CONF_LOCAL_KEY)
+                    _LOGGER.info("New local key retrieved from Tuya Cloud")
+                    defaults[CONF_LOCAL_KEY] = cloud_local_key
                     note = "\nNOTE: a new local_key has been retrieved using cloud API"
                     placeholders = {"for_device": f" for device `{dev_id}`.{note}"}
                     if self.nodeID:
@@ -701,22 +697,26 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
 
     async def async_step_choose_template(self, user_input=None):
         """Handle asking which templates to use"""
+        errors = {}
+        description_placeholders = {"templates_info_url": TEMPLATES_INFO_URL}
         if user_input is not None:
-            self.use_template = True
-            filename = user_input.get(TEMPLATES)
-            _config = await self.hass.async_add_executor_job(
-                templates.import_config, filename
-            )
-            dev_conf = self.device_data
-            dev_conf[CONF_ENTITIES] = _config
-            dev_conf[CONF_DPS_STRINGS] = self.dps_strings
-            dev_conf[CONF_NODE_ID] = self.nodeID
-            self.device_data = dev_conf
+            try:
+                config = await self.hass.async_add_executor_job(
+                    templates.import_config, user_input.get(TEMPLATES)
+                )
+            except (OSError, ValueError) as ex:
+                errors["base"] = "unknown"
+                description_placeholders["ex"] = str(ex)
+            else:
+                self.use_template = True
+                self.device_data[CONF_ENTITIES] = config
+                self.device_data[CONF_DPS_STRINGS] = self.dps_strings
+                self.device_data[CONF_NODE_ID] = self.nodeID
+                self.entities = config
+                self.template_device = self.device_data
+                self.editing_device = True
+                return await self.async_step_configure_device()
 
-            self.entities = dev_conf[CONF_ENTITIES]
-            self.template_device = self.device_data
-            self.editing_device = True
-            return await self.async_step_configure_device()
         templates_list = await self.hass.async_add_executor_job(
             templates.list_templates
         )
@@ -726,9 +726,8 @@ class LocalTuyaOptionsFlowHandler(OptionsFlow):
         return self.async_show_form(
             step_id="choose_template",
             data_schema=schema,
-            # hassfest rejects URLs inside translated strings, so the link is
-            # passed as a placeholder -- the same pattern the other steps use.
-            description_placeholders={"templates_info_url": TEMPLATES_INFO_URL},
+            errors=errors,
+            description_placeholders=description_placeholders,
         )
 
     async def async_step_entity(self, user_input=None):

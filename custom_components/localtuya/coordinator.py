@@ -36,8 +36,6 @@ from .const import (
     CONF_LOCAL_KEY,
     CONF_NODE_ID,
     CONF_NO_CLOUD,
-    CONF_TUYA_IP,
-    DATA_DISCOVERY,
     DOMAIN,
     DeviceConfig,
     RESTORE_STATES,
@@ -530,16 +528,10 @@ class TuyaDevice(TuyaListener, ContextualLogger):
                 if new_node_id := cloud_devs[dev_id].get(CONF_NODE_ID):
                     new_data[CONF_DEVICES][dev_id][CONF_NODE_ID] = new_node_id
 
-                # Update Gateway ID and IP
+                # Update the gateway ID using the cloud account.
                 if new_gw := get_gateway_by_deviceid(dev_id, cloud_devs):
                     self.info(f"Gateway ID has been updated to: {new_gw.id}")
                     new_data[CONF_DEVICES][dev_id][CONF_GATEWAY_ID] = new_gw.id
-
-                    discovery = self.hass.data[DOMAIN].get(DATA_DISCOVERY)
-                    if discovery and (local_gw := discovery.devices.get(new_gw.id)):
-                        new_ip = local_gw.get(CONF_TUYA_IP, self._device_config.host)
-                        new_data[CONF_DEVICES][dev_id][CONF_HOST] = new_ip
-                        self.info(f"IP has been updated to: {new_ip}")
 
             new_data[CONF_DEVICES][dev_id][CONF_LOCAL_KEY] = self.local_key
             new_data[ATTR_UPDATED_AT] = str(int(time.time() * 1000))

@@ -26,6 +26,7 @@ from homeassistant.components import persistent_notification
 from homeassistant.const import STATE_OFF
 from homeassistant.core import ServiceCall, State, callback, HomeAssistant
 from homeassistant.exceptions import ServiceValidationError, NoEntitySpecifiedError
+from homeassistant.helpers.service import async_register_admin_service
 from homeassistant.helpers.storage import Store
 
 from .entity import LocalTuyaEntity, async_setup_entry
@@ -478,7 +479,22 @@ async def async_setup_services(hass: HomeAssistant, entities: list[LocalTuyaRemo
                 "Ensure that the fields for Raw Base64 code or header/key are valid"
             )
 
-    hass.services.async_register("localtuya", "remote_add_code", _handle_add_key)
+    async_register_admin_service(
+        hass,
+        "localtuya",
+        "remote_add_code",
+        _handle_add_key,
+        schema=vol.Schema(
+            {
+                vol.Required("target"): str,
+                vol.Required("device_name"): str,
+                vol.Required("command_name"): str,
+                vol.Optional("base64"): str,
+                vol.Optional("head"): str,
+                vol.Optional("key"): str,
+            }
+        ),
+    )
 
 
 async_setup_entry = partial(

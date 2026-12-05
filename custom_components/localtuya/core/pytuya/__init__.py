@@ -57,7 +57,6 @@ from .const import (
     CMDType,
     SubdeviceState,
     Affix,
-    TuyaHeader,
     TuyaMessage,
     MessagePayload,
     MessagesFormat,
@@ -274,6 +273,7 @@ class MessageDispatcher(ContextualLogger):
         self.callback_status_update = callback_status_update
         self.version = protocol_version
         self.local_key = local_key
+        self.session_ready = protocol_version < 3.4
 
     def abort(self):
         """Abort all waiting clients."""
@@ -281,7 +281,7 @@ class MessageDispatcher(ContextualLogger):
             feature = self.listeners.pop(feat)
             feature.cancel("aborted")
 
-    async def wait_for(self, seqno, cmd, timeout=TIMEOUT_REPLY):
+    async def wait_for(self, seqno, cmd, timeout=TIMEOUT_REPLY, *, send=None):
         """Wait for response to a sequence number to be received and return it."""
         if seqno in self.listeners:
             self.debug(f"listener exists for {seqno}")
@@ -292,6 +292,8 @@ class MessageDispatcher(ContextualLogger):
         future = asyncio.Future()
         self.listeners[seqno] = future
         try:
+            if send is not None:
+                await send()
             response = await asyncio.wait_for(future, timeout=timeout)
             return response
         except asyncio.TimeoutError:
@@ -310,61 +312,61 @@ class MessageDispatcher(ContextualLogger):
         if isinstance(future, asyncio.Future) and not future.done():
             future.set_result(msg)
         else:
-            self.debug(f"{seqno} - Got additional message without request: skip {msg}")
+            self.debug("Ignoring additional message for sequence number %d", seqno)
 
     def add_data(self, data: bytes):
         """Add new data to the buffer and try to parse messages."""
         self.buffer += data
-        prefixes_bin = {prefix.bin for prefix in Affix.prefixes}
-        suffixes_bin = {suffix.bin for suffix in Affix.suffixes}
-        header_len = struct.calcsize(MessagesFormat.END_55AA)
-        while self.buffer:
+        if self.version >= 3.5:
+            prefix = Affix.prefix_6699.bin
+            header_size = struct.calcsize(MessagesFormat.HEADER_6699)
+        else:
+            prefix = Affix.prefix_55aa.bin
+            header_size = struct.calcsize(MessagesFormat.HEADER_55AA)
+        while len(self.buffer) >= len(prefix):
+            prefix_index = self.buffer.find(prefix)
+            if prefix_index < 0:
+                # Keep a possible partial prefix across TCP reads.
+                self.buffer = self.buffer[-(len(prefix) - 1) :]
+                return
 
-            # Check if enough data for measage header
-            if len(self.buffer) < header_len:
-                break
+            self.buffer = self.buffer[prefix_index:]
+            if len(self.buffer) < header_size:
+                return
 
-            if (prefix_index := self.buffer.find(Affix.prefix_55aa.bin)) == -1:
-                prefix_index = self.buffer.find(Affix.prefix_6699.bin)
+            try:
+                header = parser.parse_header(self.buffer, logger=self)
+            except parser.DecodeError as exc:
+                self.debug("Discarding invalid frame header: %s", exc)
+                self.buffer = self.buffer[1:]
+                continue
 
-            if prefix_index == -1:
-                self.debug(f"Invalid prefix: {self.buffer!r}")
-                self.buffer = b""
-            elif self.buffer[:4] not in (prefixes_bin) and prefix_index > 0:
-                self.debug(f"prefix is not at the end: {self.buffer}")
-                self.buffer = self.buffer[prefix_index:]
-
-            if (suffix_index := self.buffer.find(Affix.suffix_55aa.bin)) == -1:
-                suffix_index = self.buffer.find(Affix.suffix_6699.bin)
-
-            # if not any (self.buffer.endswith(suffix) for suffix in suffixes)
-            if suffix_index == -1:
-                self.debug(f"Invalid suffix: {self.buffer!r}")
-                self.buffer = b""
-            if not any(self.buffer.endswith(suffix_bin) for suffix_bin in suffixes_bin):
-                self.debug(f"suffix is not at the end: {self.buffer!r}")
-                break
-                # self.buffer = self.buffer[: suffix_index + 4]
-
-            header = parser.parse_header(self.buffer, logger=self)
             if len(self.buffer) < header.total_length:
-                self.debug(f"Not enough data to parse: {self.buffer}")
-                break  # not enough data.
+                return
 
-            hmac_key = self.local_key if self.version >= 3.4 else None
-            no_retcode = False
-            msg = parser.unpack_message(
-                self.buffer,
-                header=header,
-                hmac_key=hmac_key,
-                no_retcode=no_retcode,
-                logger=self,
+            frame, self.buffer = (
+                self.buffer[: header.total_length],
+                self.buffer[header.total_length :],
             )
-            self.buffer = self.buffer[header.total_length :]
+            try:
+                hmac_key = self.local_key if self.version >= 3.4 else None
+                msg = parser.unpack_message(frame, header=header, hmac_key=hmac_key)
+            except parser.DecodeError as exc:
+                self.debug("Discarding invalid frame: %s", exc)
+                continue
+
             self._dispatch(msg)
 
     def _dispatch(self, msg: TuyaMessage):
         """Dispatch a message to someone that is listening."""
+
+        if not self.session_ready:
+            if msg.cmd == CMDType.SESS_KEY_NEG_RESP and msg.payload:
+                self._release_listener(self.SESS_KEY_SEQNO, msg)
+            return
+
+        if msg.cmd == CMDType.SESS_KEY_NEG_RESP:
+            return
 
         self.debug("Dispatching message CMD %r %s", msg.cmd, msg)
 
@@ -378,9 +380,6 @@ class MessageDispatcher(ContextualLogger):
         elif msg.cmd == CMDType.UPDATEDPS:
             self.debug("Got normal updatedps response")
             self._release_listener(self.RESET_SEQNO, msg)
-        elif msg.cmd == CMDType.SESS_KEY_NEG_RESP:
-            self.debug("Got key negotiation response")
-            self._release_listener(self.SESS_KEY_SEQNO, msg)
         elif msg.cmd == CMDType.STATUS:
             if self.RESET_SEQNO in self.listeners:
                 self.debug("Got reset status update")
@@ -487,8 +486,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         self.heartbeater: asyncio.Task | None = None
         self._sub_devs_query_task: asyncio.Task | None = None
         self.dps_cache = {}
-        self.local_nonce = b"0123456789abcdef"  # not-so-random random key
-        self.remote_nonce = b""
+        self._session_lock = asyncio.Lock()
         self.dps_whitelist = UPDATE_DPS_WHITELIST
         self.dispatched_dps = {}  # Store payload so we can trigger an event in HA.
         self._last_command_sent = 1  # The time last command was sent
@@ -676,6 +674,8 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             while self.last_command_sent < 0.050:
                 await asyncio.sleep(0.010)
 
+            if not self.is_connected:
+                raise ConnectionAbortedError("Tuya transport is closed")
             self._last_command_sent = time.monotonic()
             self.transport.write(data)
 
@@ -694,6 +694,9 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         """Clean up session."""
         self.debug(f"Cleaning up session.")
         self.local_key = self.real_local_key
+        self.dispatcher.local_key = self.real_local_key
+        self.dispatcher.session_ready = self.version < 3.4
+        self.dispatcher.buffer = b""
 
         if self.heartbeater:
             self.heartbeater.cancel()
@@ -701,51 +704,11 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         if self._sub_devs_query_task:
             self._sub_devs_query_task.cancel()
 
-        if self.is_connected:
-            self.transport.close()
+        transport, self.transport = self.transport, None
+        if transport is not None and not transport.is_closing():
+            transport.close()
 
-        if self.dispatcher:
-            self.dispatcher.abort()
-
-    async def exchange_quick(self, payload, recv_retries):
-        """Similar to exchange() but never retries sending and does not decode the response."""
-        if not self.is_connected:
-            self.debug("send quick failed, could not get socket: %s", payload)
-            return None
-        enc_payload = (
-            self._encode_message(payload)
-            if isinstance(payload, MessagePayload)
-            else payload
-        )
-        # self.debug("Quick-dispatching message %s, seqno %s", binascii.hexlify(enc_payload), self.seqno)
-
-        try:
-            await self.transport_write(enc_payload)
-        except (Exception, TimeoutError) as ee:  # pylint: disable=broad-except
-            return self.clean_up_session()
-
-        while recv_retries:
-            try:
-                seqno = MessageDispatcher.SESS_KEY_SEQNO
-                msg = await self.dispatcher.wait_for(seqno, payload.cmd)
-                # for 3.4 devices, we get the starting seqno with the SESS_KEY_NEG_RESP message
-                self.seqno = msg.seqno
-            except Exception:  # pylint: disable=broad-except
-                msg = None
-            if msg and len(msg.payload) != 0:
-                return msg
-            recv_retries -= 1
-            if recv_retries == 0:
-                self.debug(
-                    "received null payload (%r) but out of recv retries, giving up", msg
-                )
-            else:
-                self.debug(
-                    "received null payload (%r), fetch new one - %s retries remaining",
-                    msg,
-                    recv_retries,
-                )
-        return None
+        self.dispatcher.abort()
 
     async def exchange(
         self,
@@ -758,10 +721,9 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         if not self.is_connected:
             return None
 
-        if self.version >= 3.4 and self.real_local_key == self.local_key:
-            self.debug("3.4 or 3.5 device: negotiating a new session key")
+        if not self.dispatcher.session_ready:
             if not await self._negotiate_session_key():
-                return self.clean_up_session()
+                return None
 
         self.debug(
             "Sending command %s (device type: %s) DPS: %s", command, self.dev_type, dps
@@ -791,7 +753,6 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             self.debug("Wait was aborted for seqno %d", seqno)
             return None
 
-        # TODO: Verify stuff, e.g. CRC sequence number?
         if (
             real_cmd in [CMDType.HEART_BEAT, CMDType.CONTROL, CMDType.CONTROL_NEW]
             and len(msg.payload) == 0
@@ -1024,93 +985,75 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         return json_payload
 
     async def _negotiate_session_key(self):
-        self.remote_nonce = b""
-        self.local_key = self.real_local_key
-        self.dispatcher.local_key = self.real_local_key
-
-        rkey = None
-        try:
-            rkey = await self.exchange_quick(
-                MessagePayload(CMDType.SESS_KEY_NEG_START, self.local_nonce), 2
-            )
-        except:
-            # Device may instantly disconnect if we sent send wrong localkey.
+        async with self._session_lock:
             if not self.is_connected:
-                raise ConnectionAbortedError("Session key negotiation failed on step 1")
-
-        if not rkey or not isinstance(rkey, TuyaMessage) or len(rkey.payload) < 48:
-            # error
-            self.debug("session key negotiation failed on step 1")
-
-            return False
-
-        if rkey.cmd != CMDType.SESS_KEY_NEG_RESP:
-            self.debug(
-                "session key negotiation step 2 returned wrong command: %d", rkey.cmd
-            )
-            return False
-
-        payload = rkey.payload
-        if self.version == 3.4:
-            try:
-                # self.debug("decrypting %r using %r", payload, self.real_local_key)
-                cipher = AESCipher(self.real_local_key)
-                payload = cipher.decrypt(payload, False, decode_text=False)
-            except Exception as ex:
-                self.debug(
-                    "session key step 2 decrypt failed, payload=%r with len:%d (%s)",
-                    payload,
-                    len(payload),
-                    ex,
-                )
                 return False
+            if self.dispatcher.session_ready:
+                return True
 
-        self.debug("decrypted session key negotiation step 2: payload=%r", payload)
+            try:
+                return await self._exchange_session_key()
+            except asyncio.CancelledError:
+                if self.is_connected or asyncio.current_task().cancelling():
+                    raise
+                return False
+            except OSError as exc:
+                self.debug("Session key negotiation failed: %s", exc)
+                return False
+            finally:
+                if not self.dispatcher.session_ready:
+                    self.clean_up_session()
 
-        if len(payload) < 48:
-            self.debug("session key negotiation step 2 failed, too short response")
-            return False
-
-        self.remote_nonce = payload[:16]
-        hmac_check = hmac.new(self.local_key, self.local_nonce, sha256).digest()
-
-        if hmac_check != payload[16:48]:
-            self.debug(
-                "session key negotiation step 2 failed HMAC check! wanted=%r but got=%r",
-                binascii.hexlify(hmac_check),
-                binascii.hexlify(payload[16:48]),
-            )
-
-        # self.debug("session local nonce: %r remote nonce: %r", self.local_nonce, self.remote_nonce)
-        rkey_hmac = hmac.new(self.local_key, self.remote_nonce, sha256).digest()
-        await self.exchange_quick(
-            MessagePayload(CMDType.SESS_KEY_NEG_FINISH, rkey_hmac), None
+    async def _exchange_session_key(self):
+        local_nonce = os.urandom(16)
+        start = MessagePayload(CMDType.SESS_KEY_NEG_START, local_nonce)
+        encoded_start = self._encode_message(start)
+        response = await self.dispatcher.wait_for(
+            MessageDispatcher.SESS_KEY_SEQNO,
+            start.cmd,
+            send=lambda: self.transport_write(encoded_start),
         )
 
-        self.local_key = bytes(
-            [a ^ b for (a, b) in zip(self.local_nonce, self.remote_nonce)]
-        )
-        # self.debug("Session nonce XOR'd: %r" % self.local_key)
-
+        payload = response.payload
         cipher = AESCipher(self.real_local_key)
         if self.version == 3.4:
-            self.local_key = self.dispatcher.local_key = cipher.encrypt(
-                self.local_key, False, pad=False
-            )
+            try:
+                payload = cipher.decrypt(payload, use_base64=False, decode_text=False)
+            except (TypeError, ValueError):
+                self.debug("Invalid encrypted session challenge response")
+                return False
+
+        challenge_mac = hmac.new(self.real_local_key, local_nonce, sha256).digest()
+        if len(payload) < 48 or not hmac.compare_digest(challenge_mac, payload[16:48]):
+            self.debug("Invalid session challenge response")
+            return False
+
+        remote_nonce = payload[:16]
+        session_nonce = bytes(
+            local ^ remote for local, remote in zip(local_nonce, remote_nonce)
+        )
+        if self.version == 3.4:
+            session_key = cipher.encrypt(session_nonce, use_base64=False, pad=False)
         else:
-            iv = self.local_nonce[:12]
-            self.debug("Session IV: %r", iv)
-            self.local_key = self.dispatcher.local_key = cipher.encrypt(
-                self.local_key, use_base64=False, pad=False, iv=iv
+            # Protocol 3.5 derives the key from the GCM ciphertext using the client nonce.
+            session_key = cipher.encrypt(
+                session_nonce, use_base64=False, pad=False, iv=local_nonce[:12]
             )[12:28]
 
-        self.debug("Session key negotiate success! session key: %r", self.local_key)
+        self.seqno = response.seqno
+        finish_mac = hmac.new(self.real_local_key, remote_nonce, sha256).digest()
+        finish = MessagePayload(CMDType.SESS_KEY_NEG_FINISH, finish_mac)
+        await self.transport_write(self._encode_message(finish))
+        if not self.is_connected:
+            return False
+        self.local_key = self.dispatcher.local_key = session_key
+        self.dispatcher.session_ready = True
+        self.debug("Session key negotiation succeeded")
         return True
 
     # adds protocol header (if needed) and encrypts
     def _encode_message(self, msg: MessagePayload):
         hmac_key = None
-        iv = None
         payload = msg.payload
         self.cipher = AESCipher(self.local_key)
 
@@ -1119,10 +1062,10 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
             if msg.cmd not in NO_PROTOCOL_HEADER_CMDS:
                 # add the 3.x header
                 payload = self.version_header + payload
-            self.debug("final payload for cmd %r: %r", msg.cmd, payload)
+            if msg.cmd not in (CMDType.SESS_KEY_NEG_START, CMDType.SESS_KEY_NEG_FINISH):
+                self.debug("final payload for cmd %r: %r", msg.cmd, payload)
 
             if self.version >= 3.5:
-                iv = True
                 # seqno cmd retcode payload crc crc_good, prefix, iv
                 msg = TuyaMessage(
                     self.seqno,

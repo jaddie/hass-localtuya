@@ -2,89 +2,116 @@
 Helpers functions for HASS-LocalTuya.
 """
 
-import asyncio
-import logging
-import os.path
+import os
+import stat
 from enum import Enum
-from fnmatch import fnmatch
+from pathlib import Path
 from typing import NamedTuple
 
-from homeassistant.util.yaml import load_yaml, dump
-from homeassistant.const import CONF_PLATFORM, CONF_ENTITIES
-
+from homeassistant.const import CONF_ENTITIES, CONF_PLATFORM
+from homeassistant.util.yaml import dump
+from yaml import YAMLError, safe_load
 
 import custom_components.localtuya.templates as templates_dir
 
-JSON_TYPE = list | dict | str
-
-_LOGGER = logging.getLogger(__name__)
+_TEMPLATE_SUFFIXES = {".yaml", ".yml"}
 
 
-###############################
-#          Templates          #
-###############################
+def _open_template(filename: str, mode: str):
+    """Open a regular YAML file directly inside the template directory."""
+    if (
+        not isinstance(filename, str)
+        or any(separator in filename for separator in ("/", "\\", "\0"))
+        or Path(filename).suffix.lower() not in _TEMPLATE_SUFFIXES
+    ):
+        raise ValueError("Choose a .yaml or .yml filename in the template directory")
+
+    def opener(name, flags):
+        directory = os.open(
+            Path(templates_dir.__file__).parent,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+        )
+        try:
+            fd = os.open(
+                name,
+                (flags & ~os.O_TRUNC) | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=directory,
+            )
+        finally:
+            os.close(directory)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("Choose a regular template file without links")
+            if flags & os.O_TRUNC:
+                os.ftruncate(fd, 0)
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    return open(filename, mode, encoding="utf-8", opener=opener)
+
+
 class templates:
 
-    def yaml_dump(config, fname: str | None = None) -> JSON_TYPE:
-        """Save yaml config."""
-        try:
-            with open(fname, "w", encoding="utf-8") as conf_file:
-                return conf_file.write(dump(config))
-        except UnicodeDecodeError as exc:
-            _LOGGER.error("Unable to save file %s: %s", fname, exc)
-
     def list_templates():
-        """Return the available templates files."""
-        dir = os.path.dirname(templates_dir.__file__)
-        files = {}
-        for e in sorted(os.scandir(dir), key=lambda e: e.name):
-            file: str = e.name.lower()
-            if e.is_file() and (fnmatch(file, "*yaml") or fnmatch(file, "*yml")):
-                # fn = str(file).replace(".yaml", "").replace("_", " ")
-                files[e.name] = e.name
-        return files
+        """Return the available template files."""
+        with os.scandir(Path(templates_dir.__file__).parent) as entries:
+            return {
+                entry.name: entry.name
+                for entry in sorted(entries, key=lambda entry: entry.name)
+                if Path(entry.name).suffix.lower() in _TEMPLATE_SUFFIXES
+                and entry.is_file(follow_symlinks=False)
+                and entry.stat(follow_symlinks=False).st_nlink == 1
+            }
 
     def import_config(filename):
         """Create a data that can be used as config in localtuya."""
-        template_dir = os.path.dirname(templates_dir.__file__)
-        template_file = os.path.join(template_dir, filename)
-        _config = load_yaml(template_file)
+        with _open_template(filename, "r") as conf_file:
+            try:
+                config = safe_load(conf_file)
+            except YAMLError as exc:
+                raise ValueError("Template contains invalid YAML") from exc
+        if not isinstance(config, list) or not config:
+            raise ValueError("No entities found in the template")
         entities = []
-        for cfg in _config:
-            ent = {}
-            for plat, values in cfg.items():
-                for key, value in values.items():
-                    ent[str(key)] = (
-                        str(value)
-                        if not isinstance(value, (bool, float, dict, list))
-                        else value
-                    )
-                ent[CONF_PLATFORM] = plat
+        for cfg in config:
+            if not isinstance(cfg, dict) or len(cfg) != 1:
+                raise ValueError("Each template entity must specify one platform")
+            ((platform, values),) = cfg.items()
+            if not isinstance(platform, str) or not isinstance(values, dict):
+                raise ValueError(
+                    "Each template platform must have a mapping of settings"
+                )
+            ent = {
+                str(key): (
+                    value
+                    if isinstance(value, (bool, float, dict, list))
+                    else str(value)
+                )
+                for key, value in values.items()
+            }
+            ent[CONF_PLATFORM] = platform
             entities.append(ent)
-        if not entities:
-            raise ValueError("No entities found the can be used for localtuya")
         return entities
 
-    @classmethod
-    def export_config(cls, config: dict, config_name: str):
-        """Create a yaml config file for localtuya."""
+    def export_config(config: dict, config_name: str):
+        """Create a YAML template from a LocalTuya device configuration."""
         export_config = []
         for cfg in config[CONF_ENTITIES]:
-            # Special case device_classes
-            for k, v in cfg.items():
-                if not type(v) is str and isinstance(v, Enum):
-                    cfg[k] = v.value
-
-            ents = {cfg[CONF_PLATFORM]: cfg}
-            export_config.append(ents)
-        fname = (
-            config_name + ".yaml" if not config_name.endswith(".yaml") else config_name
-        )
-        fname = fname.replace(" ", "_")
-        template_dir = os.path.dirname(templates_dir.__file__)
-        template_file = os.path.join(template_dir, fname)
-
-        cls.yaml_dump(export_config, template_file)
+            entity = {
+                key: value.value if isinstance(value, Enum) else value
+                for key, value in cfg.items()
+            }
+            export_config.append({entity[CONF_PLATFORM]: entity})
+        filename = config_name.replace(" ", "_")
+        if Path(filename).suffix.lower() not in _TEMPLATE_SUFFIXES:
+            filename += ".yaml"
+        yaml = dump(export_config)
+        with _open_template(filename, "w") as conf_file:
+            conf_file.write(yaml)
 
 
 ################################
