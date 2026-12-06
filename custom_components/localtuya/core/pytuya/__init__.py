@@ -131,6 +131,8 @@ NO_PROTOCOL_HEADER_CMDS = [
 HEARTBEAT_INTERVAL = 8.3
 TIMEOUT_CONNECT = 5
 TIMEOUT_REPLY = 5
+# Older releases waited through two reply windows for the handshake.
+TIMEOUT_SESSION_NEGOTIATION = 2 * TIMEOUT_REPLY
 
 # DPS that are known to be safe to use with update_dps (0x12) command
 UPDATE_DPS_WHITELIST = [18, 19, 20]  # Socket (Wi-Fi)
@@ -1011,6 +1013,7 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         response = await self.dispatcher.wait_for(
             MessageDispatcher.SESS_KEY_SEQNO,
             start.cmd,
+            timeout=TIMEOUT_SESSION_NEGOTIATION,
             send=lambda: self.transport_write(encoded_start),
         )
 

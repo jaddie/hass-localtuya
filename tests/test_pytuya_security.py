@@ -5,7 +5,7 @@ import hmac
 import logging
 import struct
 from hashlib import sha256
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -120,9 +120,14 @@ async def test_session_negotiation(version, mode, caplog):
                 protocol.connection_lost(None)
 
         transport.write.side_effect = write_to_test_device
-        results = await asyncio.gather(
-            protocol._negotiate_session_key(), protocol._negotiate_session_key()
-        )
+        with patch.object(
+            protocol.dispatcher, "wait_for", wraps=protocol.dispatcher.wait_for
+        ) as wait_for:
+            results = await asyncio.gather(
+                protocol._negotiate_session_key(), protocol._negotiate_session_key()
+            )
+            wait_for.assert_awaited_once()
+            assert wait_for.await_args.kwargs["timeout"] == 10
 
     if mode == "success":
         assert results == [True, True]
