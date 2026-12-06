@@ -27,6 +27,53 @@ KEY = b"network-test-key"
 REMOTE_NONCE = b"test-device-seed"
 
 
+async def test_heartbeat_accepts_reply_during_write():
+    listener = EmptyListener()
+    protocol = TuyaProtocol("test-device", KEY.decode(), 3.5, True, listener)
+    protocol.dispatcher.session_ready = True
+    transport = Mock()
+    transport.is_closing.return_value = False
+    protocol.connection_made(transport)
+    transport.write.side_effect = lambda _: protocol.data_received(
+        device_frame(3.5, CMDType.HEART_BEAT, b"")
+    )
+
+    await asyncio.wait_for(protocol.heartbeat(), timeout=1)
+
+    transport.write.assert_called_once()
+    assert protocol.is_connected
+    assert not protocol.dispatcher.listeners
+
+
+@pytest.mark.parametrize("heartbeat_replies", (False, True))
+async def test_heartbeat_does_not_interfere_with_pending_status(heartbeat_replies):
+    dispatcher = MessageDispatcher("test-device", Mock(), 3.5, KEY)
+    dispatcher.session_ready = True
+    status_request = asyncio.ensure_future(dispatcher.wait_for(1, CMDType.DP_QUERY_NEW))
+    try:
+        await asyncio.sleep(0)
+        if heartbeat_replies:
+            await dispatcher.wait_for(
+                dispatcher.HEARTBEAT_SEQNO,
+                CMDType.HEART_BEAT,
+                send=lambda: deliver_heartbeat(dispatcher),
+            )
+        else:
+            with pytest.raises(TimeoutError):
+                await dispatcher.wait_for(
+                    dispatcher.HEARTBEAT_SEQNO, CMDType.HEART_BEAT, timeout=0
+                )
+        dispatcher.add_data(device_frame(3.5, CMDType.DP_QUERY_NEW, b"status"))
+        assert (await asyncio.wait_for(status_request, timeout=1)).payload == b"status"
+    finally:
+        dispatcher.abort()
+        await asyncio.gather(status_request, return_exceptions=True)
+
+
+async def deliver_heartbeat(dispatcher):
+    dispatcher.add_data(device_frame(3.5, CMDType.HEART_BEAT, b""))
+
+
 def device_frame(version, cmd, payload, key=KEY):
     """Encode a response from a test device."""
     retcode = 0

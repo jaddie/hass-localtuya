@@ -286,9 +286,7 @@ class MessageDispatcher(ContextualLogger):
     async def wait_for(self, seqno, cmd, timeout=TIMEOUT_REPLY, *, send=None):
         """Wait for response to a sequence number to be received and return it."""
         if seqno in self.listeners:
-            self.debug(f"listener exists for {seqno}")
-            if seqno == self.HEARTBEAT_SEQNO:
-                raise Exception(f"listener exists for {seqno}")
+            raise RuntimeError(f"Already waiting for sequence number {seqno}")
 
         self.debug("Command %d waiting for seq. number %d", cmd, seqno)
         future = asyncio.Future()
@@ -299,12 +297,14 @@ class MessageDispatcher(ContextualLogger):
             response = await asyncio.wait_for(future, timeout=timeout)
             return response
         except asyncio.TimeoutError:
-            self.abort()
             raise TimeoutError(
                 f"Command {cmd} timed out waiting for sequence number {seqno}"
             )
         finally:
-            self.listeners.pop(seqno, True)
+            if self.listeners.get(seqno) is future:
+                self.listeners.pop(seqno)
+            if not future.done():
+                future.cancel()
 
     def _release_listener(self, seqno, msg):
         if seqno not in self.listeners:
@@ -372,14 +372,16 @@ class MessageDispatcher(ContextualLogger):
 
         self.debug("Dispatching message CMD %r %s", msg.cmd, msg)
 
+        if msg.cmd == CMDType.HEART_BEAT:
+            self.debug("Got heartbeat response")
+            self._release_listener(self.HEARTBEAT_SEQNO, msg)
+            return
+
         if msg.seqno in self.listeners:
             self.debug("Dispatching sequence number %d", msg.seqno)
             self._release_listener(msg.seqno, msg)
 
-        if msg.cmd == CMDType.HEART_BEAT:
-            self.debug("Got heartbeat response")
-            self._release_listener(self.HEARTBEAT_SEQNO, msg)
-        elif msg.cmd == CMDType.UPDATEDPS:
+        if msg.cmd == CMDType.UPDATEDPS:
             self.debug("Got normal updatedps response")
             self._release_listener(self.RESET_SEQNO, msg)
         elif msg.cmd == CMDType.STATUS:
@@ -747,10 +749,13 @@ class TuyaProtocol(asyncio.Protocol, ContextualLogger):
         enc_payload = self._encode_message(payload)
 
         try:
-            await self.transport_write(enc_payload)
-        except Exception:  # pylint: disable=broad-except
+            msg = await self.dispatcher.wait_for(
+                seqno, payload.cmd, send=lambda: self.transport_write(enc_payload)
+            )
+        except TimeoutError:
+            raise
+        except OSError:
             return self.clean_up_session()
-        msg = await self.dispatcher.wait_for(seqno, payload.cmd)
         if msg is None:
             self.debug("Wait was aborted for seqno %d", seqno)
             return None
